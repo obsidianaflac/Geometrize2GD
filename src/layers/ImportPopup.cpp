@@ -2,17 +2,20 @@
 
 ImportPopup* ImportPopup::create(CCArray* selectedObj) {
     ImportPopup* ret = new ImportPopup();
-    if (ret && ret->initAnchored(385.f, 245.f, selectedObj)) {
+    if (ret->init(selectedObj)) {
         ret->autorelease();
-    } else {
-        delete ret;
-        ret = nullptr;
+        return ret;
     }
-    return ret;
+    delete ret;
+    return nullptr;
 }
 
 // Setups the layer
-bool ImportPopup::setup(CCArray* selectedObj) {
+bool ImportPopup::init(CCArray* selectedObj) {
+    if (!Popup::init(ImportPopup::m_popupSize.width, ImportPopup::m_popupSize.height)) {
+        return false;
+    }
+
     this->m_centerObj = CCArrayExt<GameObject*>(selectedObj)[0];
 
     this->m_countLabel = CCLabelBMFont::create("Objects: 0", "bigFont.fnt");
@@ -70,9 +73,10 @@ bool ImportPopup::setup(CCArray* selectedObj) {
     this->m_drawScaleInput->setID("draw-input");
     this->m_drawScaleInput->setPosition({ImportPopup::m_popupSize.width / 2 + 65.f,ImportPopup::m_popupSize.height / 2 - 15.f});
     this->m_drawScaleInput->setVisible(false);
-    this->m_drawScaleInput->getInputNode()->setLabelPlaceholderScale(0.5);
-    this->m_drawScaleInput->getInputNode()->setMaxLabelScale(0.6);
-    this->m_drawScaleInput->setDelegate(static_cast<TextInputDelegate*>(this));
+    // TODO(v6): getInputNode() was removed, so the placeholder/label scale tweaks are skipped for now
+    this->m_drawScaleInput->setCallback([this](std::string const& text) {
+        this->onScaleChanged(text);
+    });
 
     this->m_zLayerInput = TextInput::create(50.f, "Int", "bigFont.fnt");
     this->m_zLayerInput->setCommonFilter(CommonFilter::Int);
@@ -81,9 +85,10 @@ bool ImportPopup::setup(CCArray* selectedObj) {
     this->m_zLayerInput->setID("zlayer-input");
     this->m_zLayerInput->setPosition({ImportPopup::m_popupSize.width / 2 - 65.f, ImportPopup::m_popupSize.height / 2 - 15.f});
     this->m_zLayerInput->setVisible(false);
-    this->m_zLayerInput->getInputNode()->setLabelPlaceholderScale(0.6);
-    this->m_zLayerInput->getInputNode()->setMaxLabelScale(0.6);
-    this->m_zLayerInput->setDelegate(static_cast<TextInputDelegate*>(this));
+    // TODO(v6): getInputNode() was removed, so the placeholder/label scale tweaks are skipped for now
+    this->m_zLayerInput->setCallback([this](std::string const& text) {
+        this->onZLayerChanged(text);
+    });
 
     this->m_mainLayer->addChild(this->m_fileLabel);
     this->m_mainLayer->addChild(this->m_countLabel);
@@ -109,107 +114,118 @@ void ImportPopup::importJSON(CCObject* sender) {
         {filter}
     };
 
-    // Binding a function to listener
-    m_pickListener.bind([this](Task<Result<std::filesystem::path>>::Event* event) {
-        // Notifies user if the file pick menu is just closed
-        if (event->isCancelled()) {
-            return Notification::create(
-                "Failed to open file (Task Cancelled)",
-                NotificationIcon::Error
-            )->show();
+    // Opens the file picker. The callback runs on the main thread once the user is done.
+    // The holder cancels the task by itself if this popup gets destroyed first.
+    this->m_pickTask.spawn(
+        file::pick(file::PickMode::OpenFile, options),
+        [this](Result<std::optional<asp::fs::Path>> result) {
+            this->onFilePicked(std::move(result));
         }
-        // Gets Result and checks if null
-        if (auto result = event->getValue()) {
-            // Checks does Result is empty or not
-            if(result->isErr()) {
-                return Notification::create(
-                    fmt::format("Failed to open file. Error: {}", result->err()),
-                    NotificationIcon::Error
-                )->show();
-            }
-            // Unwraps result into std::filesystem::path and checks does it end with ".json"
-            auto path = result->unwrap();
-            if (path.string().ends_with(".json")) {
+    );
+}
 
-                // Reads the json file and converts output to std::string
-                unsigned long fileSize = 0;
-                unsigned char* buffer = CCFileUtils::sharedFileUtils()->getFileData(
-                    path.string().c_str(),
-                    "rb",
-                    &fileSize
-                );
-                std::string data = std::string(reinterpret_cast<char*>(buffer), fileSize);
+// Handles the result of the file picker
+void ImportPopup::onFilePicked(Result<std::optional<asp::fs::Path>> result) {
+    if (result.isErr()) {
+        return Notification::create(
+            "Failed to open file.",
+            NotificationIcon::Error
+        )->show();
+    }
 
-                // Parses json
-                auto jsonResult = matjson::parse(data);
-                if (jsonResult.isErr()) {
-                    return Notification::create(
-                        "Failed to parse JSON!",
-                        NotificationIcon::Error
-                    )->show();
-                }
-                this->m_jsonSets = jsonResult.unwrap();
+    // Notifies user if the file pick menu is just closed
+    auto picked = result.unwrap();
+    if (!picked) {
+        return Notification::create(
+            "Failed to open file (Task Cancelled)",
+            NotificationIcon::Error
+        )->show();
+    }
 
-                if (auto temp = this->m_jsonSets["shapes"].asArray()) {
-                    this->m_jsonSets = temp.unwrap();
-                } else if (auto temp = this->m_jsonSets.asArray()) {
-                    this->m_jsonSets = temp.unwrap();
-                } else {
-                    return Notification::create(
-                        "Failed to parse \"shapes\" key as array!",
-                        NotificationIcon::Error
-                    )->show();
-                }
+    // The picker now gives an asp::fs::Path (not a std::filesystem::path),
+    // so everything below works on its string form
+    std::string pathStr = picked.value().string();
 
-                // Counts the objects
-                for (auto obj : this->m_jsonSets) {
-                    auto objType = obj["type"].asInt();
-                    auto objScore = obj["score"].asDouble();
+    // Checks does the path end with ".json"
+    if (!pathStr.ends_with(".json")) {
+        return Notification::create(
+            "Wrong file format. It must be a .json file!",
+            NotificationIcon::Error
+        )->show();
+    }
 
-                    if (!objType) {
-                        continue;
-                    }
-                    if (!objScore) {
-                        continue;
-                    }
-                    if (!this->m_validTypes.contains(
-                        objType.unwrap())) {
-                        continue;
-                    }
-                    if (objScore.unwrap() <= 0) {
-                        continue;
-                    }
-                    this->m_objsCount++;
-                }
+    // Reads the json file and converts output to std::string
+    unsigned long fileSize = 0;
+    unsigned char* buffer = CCFileUtils::sharedFileUtils()->getFileData(
+        pathStr.c_str(),
+        "rb",
+        &fileSize
+    );
+    std::string data = std::string(reinterpret_cast<char*>(buffer), fileSize);
 
-                auto countText = fmt::format("Objects: {}", this->m_objsCount);
-                auto fileText = fmt::format("File: {}", event->getValue()->unwrap().filename());
-                this->m_countLabel->setString(countText.c_str());
-                this->m_fileLabel->setString(fileText.c_str());
-                this->m_buttonMenu->getChildByID("import-btn")->setVisible(false);
-                this->m_buttonMenu->getChildByID("change-btn")->setVisible(true);
-                this->m_mainLayer->getChildByID("draw-scale-label")->setVisible(true);
-                this->m_mainLayer->getChildByID("zlayer-label")->setVisible(true);
-                this->m_buttonMenu->getChildByID("convert-btn")->setVisible(true);
-                this->m_fileLabel->setVisible(true);
-                this->m_countLabel->setVisible(true);
-                this->m_zLayerInput->setVisible(true);
-                this->m_drawScaleInput->setVisible(true);
-                this->m_objsCount = 0;
+    // Parses json
+    auto jsonResult = matjson::parse(data);
+    if (jsonResult.isErr()) {
+        return Notification::create(
+            "Failed to parse JSON!",
+            NotificationIcon::Error
+        )->show();
+    }
+    this->m_jsonSets = jsonResult.unwrap();
 
-                Notification::create(
-                    "File is imported",
-                    NotificationIcon::Success
-                )->show();
-            } else {
-                Notification::create(
-                    "Wrong file format. It must be a .json file!",
-                    NotificationIcon::Error
-                )->show();
-            }
+    if (auto temp = this->m_jsonSets["shapes"].asArray()) {
+        this->m_jsonSets = temp.unwrap();
+    } else if (auto temp = this->m_jsonSets.asArray()) {
+        this->m_jsonSets = temp.unwrap();
+    } else {
+        return Notification::create(
+            "Failed to parse \"shapes\" key as array!",
+            NotificationIcon::Error
+        )->show();
+    }
+
+    // Counts the objects
+    for (auto obj : this->m_jsonSets) {
+        auto objType = obj["type"].asInt();
+        auto objScore = obj["score"].asDouble();
+
+        if (!objType) {
+            continue;
         }
-    });
-    m_pickListener.setFilter(file::pick(file::PickMode::OpenFile, options));
+        if (!objScore) {
+            continue;
+        }
+        if (!this->m_validTypes.contains(
+            objType.unwrap())) {
+            continue;
+        }
+        if (objScore.unwrap() <= 0) {
+            continue;
+        }
+        this->m_objsCount++;
+    }
+
+    auto countText = fmt::format("Objects: {}", this->m_objsCount);
+    auto lastSlash = pathStr.find_last_of("/\\");
+    auto fileName = lastSlash == std::string::npos ? pathStr : pathStr.substr(lastSlash + 1);
+    auto fileText = fmt::format("File: {}", fileName);
+    this->m_countLabel->setString(countText.c_str());
+    this->m_fileLabel->setString(fileText.c_str());
+    this->m_buttonMenu->getChildByID("import-btn")->setVisible(false);
+    this->m_buttonMenu->getChildByID("change-btn")->setVisible(true);
+    this->m_mainLayer->getChildByID("draw-scale-label")->setVisible(true);
+    this->m_mainLayer->getChildByID("zlayer-label")->setVisible(true);
+    this->m_buttonMenu->getChildByID("convert-btn")->setVisible(true);
+    this->m_fileLabel->setVisible(true);
+    this->m_countLabel->setVisible(true);
+    this->m_zLayerInput->setVisible(true);
+    this->m_drawScaleInput->setVisible(true);
+    this->m_objsCount = 0;
+
+    Notification::create(
+        "File is imported",
+        NotificationIcon::Success
+    )->show();
 }
 
 // Parses the objects from Geometrize to GD format and places the objects inside GD Editor
@@ -360,27 +376,24 @@ void ImportPopup::checkAlert(CCObject* sender) {
 }
 
 // Checks the value inside inputs to avoid unwanted crashes
-void ImportPopup::textChanged(CCTextInputNode *p0) {
-    if (p0 == this->m_drawScaleInput->getInputNode()) {
-        auto num = utils::numFromString<float>(p0->getString());
-        if (num.isErr()) {
-            return p0->setLabelNormalColor(ccc3(255,0,0));
-        }
-        auto numUn = num.unwrap();
-        if (numUn <= 0) {
-            return p0->setLabelNormalColor(ccc3(255,0,0));
-        }
-        p0->setLabelNormalColor(ccc3(255,255,255));
-        this->m_drawScale = numUn;
-    } else if (p0 == this->m_zLayerInput->getInputNode()) {
-        auto num = utils::numFromString<int>(p0->getString());
-        if (num.isErr()) {
-            return p0->setLabelNormalColor(ccc3(255,0,0));
-        }
-        auto numUn = num.unwrap();
-        p0->setLabelNormalColor(ccc3(255,255,255));
-        this->m_zOrder = numUn;
+// TODO(v6): the old code painted the text red when the value was invalid. That needed
+// getInputNode()->setLabelNormalColor(), which no longer exists, so for now invalid values are just ignored.
+void ImportPopup::onScaleChanged(std::string const& text) {
+    auto num = utils::numFromString<float>(text);
+    if (num.isErr()) {
+        return;
     }
+    auto numUn = num.unwrap();
+    if (numUn <= 0) {
+        return;
+    }
+    this->m_drawScale = numUn;
 }
 
-
+void ImportPopup::onZLayerChanged(std::string const& text) {
+    auto num = utils::numFromString<int>(text);
+    if (num.isErr()) {
+        return;
+    }
+    this->m_zOrder = num.unwrap();
+}

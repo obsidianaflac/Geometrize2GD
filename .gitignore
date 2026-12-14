@@ -55,3 +55,8 @@ cmake-build-relwithdebinfo-ninja--clang-cl/
 
 # clangd
 .cache/
+build/
+log.txt
+log.txt
+log.txt
+log.txt
